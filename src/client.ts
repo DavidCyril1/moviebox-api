@@ -5,8 +5,9 @@
  * All requests are signed with x-tr-signature (HMAC-MD5).
  *
  * Environment variables:
- *   MB_TOKEN   – Bearer JWT from a real MovieBox session
- *   MB_PROXY   – Optional HTTP proxy, e.g. http://user:pass@host:port
+ *   MB_TOKEN         – Bearer JWT from a real MovieBox session
+ *   MB_PROXY         – Optional HTTP proxy, e.g. http://user:pass@host:port
+ *   MB_AUTH_RETRIES  – On 406/401/440: invalidate + new guest + retry (default 3, max 8)
  */
 
 import { request as uRequest, ProxyAgent } from "undici";
@@ -364,7 +365,27 @@ function buildUnauthHeaders(
   };
 }
 
-async function get<T>(path: string, _retry = false): Promise<T> {
+/** How many times to invalidate + re-register guest + retry on auth errors. */
+const AUTH_RECOVERY_RETRIES = Math.max(
+  1,
+  Math.min(8, Number(process.env["MB_AUTH_RETRIES"] || 3))
+);
+
+/** Statuses that mean the current token is dead / blocked — need a new guest. */
+function isAuthRecoveryStatus(status: number): boolean {
+  return status === 406 || status === 401 || status === 440;
+}
+
+/**
+ * Drop cached JWT so the next resolveToken/getGuestToken cannot reuse a bad one.
+ * MB_TOKEN env is intentionally bypassed after a recovery (see resolveToken).
+ */
+function invalidateToken(reason: string): void {
+  console.error(`[moviebox] invalidate token (${reason})`);
+  _cachedToken = null;
+}
+
+async function get<T>(path: string, attempt = 0): Promise<T> {
   const url = `${BASE}${path}`;
   const token = await resolveToken();
   const { statusCode, body } = await uRequest(url, {
@@ -374,11 +395,14 @@ async function get<T>(path: string, _retry = false): Promise<T> {
   let text = "";
   for await (const chunk of body) text += chunk;
 
-  // 406 "find no content" = account lost content access → refresh token and retry once
-  if (statusCode === 406 && !_retry) {
-    console.error(`[moviebox] 406 on GET ${path} — refreshing token`);
+  // 406 / 401 / 440 → invalidate → register new guest → retry (up to MB_AUTH_RETRIES)
+  if (isAuthRecoveryStatus(statusCode) && attempt < AUTH_RECOVERY_RETRIES) {
+    console.error(
+      `[moviebox] ${statusCode} on GET ${path} — auth recovery ${attempt + 1}/${AUTH_RECOVERY_RETRIES}`
+    );
+    invalidateToken(`GET ${statusCode}`);
     _cachedToken = await getGuestToken();
-    return get<T>(path, true);
+    return get<T>(path, attempt + 1);
   }
 
   if (statusCode >= 400) {
@@ -389,7 +413,7 @@ async function get<T>(path: string, _retry = false): Promise<T> {
   return json.data;
 }
 
-async function post<T>(path: string, body: unknown, _retry = false): Promise<T> {
+async function post<T>(path: string, body: unknown, attempt = 0): Promise<T> {
   const ct = "application/json; charset=utf-8";
   const bodyStr = JSON.stringify(body);
   const url = `${BASE}${path}`;
@@ -402,11 +426,14 @@ async function post<T>(path: string, body: unknown, _retry = false): Promise<T> 
   let text = "";
   for await (const chunk of resBody) text += chunk;
 
-  // 406 "find no content" = account lost content access → refresh token and retry once
-  if (statusCode === 406 && !_retry) {
-    console.error(`[moviebox] 406 on POST ${path} — refreshing token`);
+  // 406 / 401 / 440 → invalidate → register new guest → retry (up to MB_AUTH_RETRIES)
+  if (isAuthRecoveryStatus(statusCode) && attempt < AUTH_RECOVERY_RETRIES) {
+    console.error(
+      `[moviebox] ${statusCode} on POST ${path} — auth recovery ${attempt + 1}/${AUTH_RECOVERY_RETRIES}`
+    );
+    invalidateToken(`POST ${statusCode}`);
     _cachedToken = await getGuestToken();
-    return post<T>(path, body, true);
+    return post<T>(path, body, attempt + 1);
   }
 
   if (statusCode >= 400) {
