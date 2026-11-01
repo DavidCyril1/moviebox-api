@@ -1,7 +1,7 @@
 /**
  * MovieBox API client
  * Wraps https://api6.aoneroom.com/wefeed-mobile-bff/
- * Env: MB_TOKEN, MB_PROXY
+ * Env: MB_TOKEN, MB_PROXY, MB_AUTH_RETRIES (default 3 — 406/401/440 → new guest + retry)
  *
  * Token strategy (fail-soft):
  *  1) in-memory cache
@@ -161,6 +161,29 @@ function rememberToken(token, clientInfo = null) {
   _cachedToken = token;
   if (clientInfo) _cachedClientInfo = clientInfo;
   saveDiskToken(token, _cachedClientInfo);
+}
+
+/** On 406/401/440: drop memory + disk token so recovery cannot reuse a dead JWT. */
+function invalidateToken(reason) {
+  console.error(`[moviebox] invalidate token (${reason})`);
+  _cachedToken = null;
+  _cachedClientInfo = null;
+  _lastGuestFailAt = 0; // allow immediate re-register
+  try {
+    if (existsSync(TOKEN_FILE)) writeFileSync(TOKEN_FILE, "{}", "utf8");
+  } catch {
+    /* ignore */
+  }
+}
+
+/** How many times to: invalidate → register guest → retry the request (default 3, max 8). */
+const AUTH_RECOVERY_RETRIES = Math.max(
+  1,
+  Math.min(8, Number(process.env.MB_AUTH_RETRIES || 3))
+);
+
+function isAuthRecoveryStatus(status) {
+  return status === 406 || status === 401 || status === 440;
 }
 
 function activeClientInfo() {
@@ -587,116 +610,172 @@ function randomProxyDispatcher() {
   }
 }
 
-async function get(path, _retry = false) {
+async function get(path, authAttempt = 0) {
   const url = path.startsWith("http") ? path : `${BASE}${path}`;
-  const token = await resolveToken();
-  const headers = buildHeaders("GET", url, token);
 
-  const attempts = [undefined]; // direct first
-  for (let i = 0; i < 4; i++) {
-    const d = randomProxyDispatcher();
-    if (d) attempts.push(d);
-  }
-
+  // Outer loop: auth recovery (new guest token). Inner: transport/proxy attempts.
   let lastErr = null;
-  for (let i = 0; i < attempts.length; i++) {
-    const dispatcher = attempts[i];
-    try {
-      const { statusCode, body } = await uRequest(url, {
-        method: "GET",
-        headers,
-        headersTimeout: REQUEST_TIMEOUT_MS,
-        bodyTimeout: REQUEST_TIMEOUT_MS,
-        connectTimeout: 12_000,
-        dispatcher,
-      });
-      let text = "";
-      for await (const chunk of body) text += chunk;
+  for (let auth = authAttempt; auth <= AUTH_RECOVERY_RETRIES; auth++) {
+    const token = await resolveToken();
+    const headers = buildHeaders("GET", url, token);
 
-      if (statusCode === 406 || statusCode === 401) {
-        lastErr = new Error(`GET ${path} → HTTP ${statusCode}: ${text.slice(0, 200)}`);
-        console.warn(`[moviebox] ${statusCode} via ${dispatcher ? "proxy" : "direct"} — try next`);
-        if (!_retry && i === 0) {
-          getGuestToken().catch(() => {});
-        }
-        continue;
-      }
-      if (statusCode >= 400) {
-        lastErr = new Error(`GET ${path} → HTTP ${statusCode}: ${text.slice(0, 300)}`);
-        // proxy auth errors → try next
-        if (statusCode === 407 || statusCode === 502 || statusCode === 503) continue;
-        throw lastErr;
-      }
-      const json = JSON.parse(text);
-      if (json.code !== 0) throw new Error(`API error ${json.code}: ${json.message}`);
-      return json.data;
-    } catch (e) {
-      lastErr = e;
-      const msg = e instanceof Error ? e.message : String(e);
-      if (/407|Proxy|ECONN|ETIMEDOUT|timeout|socket/i.test(msg)) {
-        console.warn("[moviebox] transport fail:", msg.slice(0, 100));
-        continue;
-      }
-      // non-transport: still try next attempt once
-      if (i < attempts.length - 1) continue;
-      throw e;
+    const attempts = [undefined]; // direct first
+    for (let i = 0; i < 4; i++) {
+      const d = randomProxyDispatcher();
+      if (d) attempts.push(d);
     }
+
+    let sawAuthError = false;
+    let authStatus = 0;
+
+    for (let i = 0; i < attempts.length; i++) {
+      const dispatcher = attempts[i];
+      try {
+        const { statusCode, body } = await uRequest(url, {
+          method: "GET",
+          headers,
+          headersTimeout: REQUEST_TIMEOUT_MS,
+          bodyTimeout: REQUEST_TIMEOUT_MS,
+          connectTimeout: 12_000,
+          dispatcher,
+        });
+        let text = "";
+        for await (const chunk of body) text += chunk;
+
+        if (isAuthRecoveryStatus(statusCode)) {
+          lastErr = new Error(`GET ${path} → HTTP ${statusCode}: ${text.slice(0, 200)}`);
+          sawAuthError = true;
+          authStatus = statusCode;
+          console.warn(
+            `[moviebox] ${statusCode} via ${dispatcher ? "proxy" : "direct"} — auth recovery candidate`
+          );
+          // Don't burn every proxy on a dead token; break to refresh once
+          break;
+        }
+        if (statusCode >= 400) {
+          lastErr = new Error(`GET ${path} → HTTP ${statusCode}: ${text.slice(0, 300)}`);
+          if (statusCode === 407 || statusCode === 502 || statusCode === 503) continue;
+          throw lastErr;
+        }
+        const json = JSON.parse(text);
+        if (json.code !== 0) throw new Error(`API error ${json.code}: ${json.message}`);
+        return json.data;
+      } catch (e) {
+        lastErr = e;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (/407|Proxy|ECONN|ETIMEDOUT|timeout|socket/i.test(msg)) {
+          console.warn("[moviebox] transport fail:", msg.slice(0, 100));
+          continue;
+        }
+        if (i < attempts.length - 1) continue;
+        // fall through — may still try auth recovery if message hints 406
+        if (/HTTP 406|HTTP 401|HTTP 440/.test(msg)) {
+          sawAuthError = true;
+          break;
+        }
+        throw e;
+      }
+    }
+
+    if (sawAuthError && auth < AUTH_RECOVERY_RETRIES) {
+      console.error(
+        `[moviebox] ${authStatus || 406} on GET ${path} — invalidate + new guest (${auth + 1}/${AUTH_RECOVERY_RETRIES})`
+      );
+      invalidateToken(`GET ${authStatus || 406}`);
+      try {
+        await getGuestToken();
+      } catch (e) {
+        console.warn("[moviebox] guest re-register failed:", e?.message || e);
+      }
+      continue; // retry with new token
+    }
+
+    break; // no more auth recovery
   }
+
   throw lastErr || new Error(`GET ${path} failed all attempts`);
 }
 
-async function post(path, body, _retry = false) {
+async function post(path, body, authAttempt = 0) {
   const ct = "application/json; charset=utf-8";
   const bodyStr = JSON.stringify(body);
   const url = path.startsWith("http") ? path : `${BASE}${path}`;
-  const token = await resolveToken();
-  const headers = {
-    ...buildHeaders("POST", url, token, ct, bodyStr),
-    "content-type": ct,
-  };
-
-  const attempts = [undefined];
-  for (let i = 0; i < 4; i++) {
-    const d = randomProxyDispatcher();
-    if (d) attempts.push(d);
-  }
 
   let lastErr = null;
-  for (let i = 0; i < attempts.length; i++) {
-    const dispatcher = attempts[i];
-    try {
-      const { statusCode, body: resBody } = await uRequest(url, {
-        method: "POST",
-        headers,
-        body: bodyStr,
-        headersTimeout: REQUEST_TIMEOUT_MS,
-        bodyTimeout: REQUEST_TIMEOUT_MS,
-        connectTimeout: 12_000,
-        dispatcher,
-      });
-      let text = "";
-      for await (const chunk of resBody) text += chunk;
+  for (let auth = authAttempt; auth <= AUTH_RECOVERY_RETRIES; auth++) {
+    const token = await resolveToken();
+    const headers = {
+      ...buildHeaders("POST", url, token, ct, bodyStr),
+      "content-type": ct,
+    };
 
-      if (statusCode === 406 || statusCode === 401) {
-        lastErr = new Error(`POST ${path} → HTTP ${statusCode}: ${text.slice(0, 200)}`);
-        continue;
-      }
-      if (statusCode >= 400) {
-        lastErr = new Error(`POST ${path} → HTTP ${statusCode}: ${text.slice(0, 300)}`);
-        if (statusCode === 407 || statusCode === 502 || statusCode === 503) continue;
-        throw lastErr;
-      }
-      const json = JSON.parse(text);
-      if (json.code !== 0) throw new Error(`API error ${json.code}: ${json.message}`);
-      return json.data;
-    } catch (e) {
-      lastErr = e;
-      const msg = e instanceof Error ? e.message : String(e);
-      if (/407|Proxy|ECONN|ETIMEDOUT|timeout|socket/i.test(msg)) continue;
-      if (i < attempts.length - 1) continue;
-      throw e;
+    const attempts = [undefined];
+    for (let i = 0; i < 4; i++) {
+      const d = randomProxyDispatcher();
+      if (d) attempts.push(d);
     }
+
+    let sawAuthError = false;
+    let authStatus = 0;
+
+    for (let i = 0; i < attempts.length; i++) {
+      const dispatcher = attempts[i];
+      try {
+        const { statusCode, body: resBody } = await uRequest(url, {
+          method: "POST",
+          headers,
+          body: bodyStr,
+          headersTimeout: REQUEST_TIMEOUT_MS,
+          bodyTimeout: REQUEST_TIMEOUT_MS,
+          connectTimeout: 12_000,
+          dispatcher,
+        });
+        let text = "";
+        for await (const chunk of resBody) text += chunk;
+
+        if (isAuthRecoveryStatus(statusCode)) {
+          lastErr = new Error(`POST ${path} → HTTP ${statusCode}: ${text.slice(0, 200)}`);
+          sawAuthError = true;
+          authStatus = statusCode;
+          break;
+        }
+        if (statusCode >= 400) {
+          lastErr = new Error(`POST ${path} → HTTP ${statusCode}: ${text.slice(0, 300)}`);
+          if (statusCode === 407 || statusCode === 502 || statusCode === 503) continue;
+          throw lastErr;
+        }
+        const json = JSON.parse(text);
+        if (json.code !== 0) throw new Error(`API error ${json.code}: ${json.message}`);
+        return json.data;
+      } catch (e) {
+        lastErr = e;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (/407|Proxy|ECONN|ETIMEDOUT|timeout|socket/i.test(msg)) continue;
+        if (i < attempts.length - 1) continue;
+        if (/HTTP 406|HTTP 401|HTTP 440/.test(msg)) {
+          sawAuthError = true;
+          break;
+        }
+        throw e;
+      }
+    }
+
+    if (sawAuthError && auth < AUTH_RECOVERY_RETRIES) {
+      console.error(
+        `[moviebox] ${authStatus || 406} on POST ${path} — invalidate + new guest (${auth + 1}/${AUTH_RECOVERY_RETRIES})`
+      );
+      invalidateToken(`POST ${authStatus || 406}`);
+      try {
+        await getGuestToken();
+      } catch (e) {
+        console.warn("[moviebox] guest re-register failed:", e?.message || e);
+      }
+      continue;
+    }
+
+    break;
   }
+
   throw lastErr || new Error(`POST ${path} failed all attempts`);
 }
 
